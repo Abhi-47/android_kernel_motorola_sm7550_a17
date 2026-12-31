@@ -1,0 +1,86 @@
+name: Kernel Build Test (eqe 5.15.227)
+
+on:
+  push:
+    branches:
+      - kernel-lts-227
+      - kernel-lts-227-correct
+    paths-ignore:
+      - "README*"
+  workflow_dispatch:
+
+jobs:
+  build-eqe-kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            bc bison flex libssl-dev libelf-dev libdw-dev lz4 cpio rsync kmod \
+            python3 pahole git ca-certificates xz-utils
+          clang --version | head -n 2
+
+      - name: Configure kernel (exact eqe defconfig fragments)
+        run: |
+          mkdir -p out
+          ./scripts/kconfig/merge_config.sh -m -O out \
+            arch/arm64/configs/gki_defconfig \
+            arch/arm64/configs/vendor/kalama_GKI.config \
+            arch/arm64/configs/vendor/ext_config/moto-kalama.config \
+            arch/arm64/configs/vendor/ext_config/moto-kalama-gki.config \
+            arch/arm64/configs/vendor/ext_config/moto-kalama-eqe.config
+          # Speed up CI link while compiling every TU identically
+          ./scripts/config --file out/.config \
+            -d LTO_CLANG_FULL \
+            -d LTO_CLANG_THIN \
+            -e LTO_NONE \
+            -d DEBUG_INFO \
+            -d DEBUG_INFO_BTF
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E "^CONFIG_(LOCALVERSION|LTO|CC_VERSION|CLANG_VERSION)" out/.config || true
+          make -s O=out kernelrelease
+
+      - name: Compile Image, modules, and dtbs (-k to collect all errors)
+        run: |
+          set +e
+          make -k -j"$(nproc)" O=out \
+            ARCH=arm64 \
+            CC=clang \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            KBUILD_BUILD_USER=ci \
+            KBUILD_BUILD_HOST=github-actions \
+            Image modules 2>&1 | tee build.log
+          RC=${PIPESTATUS[0]}
+          echo "BUILD_RC=$RC" >> "$GITHUB_ENV"
+          echo "=== Compiler/linker errors ==="
+          grep -nE ": (fatal )?error:|undefined symbol|ld\.lld: error:" build.log | head -n 200 || true
+          echo "=== Total error lines ==="
+          grep -cE ": (fatal )?error:|undefined symbol|ld\.lld: error:" build.log || true
+          if [ "$RC" -eq 0 ]; then
+            ls -lh out/arch/arm64/boot/Image
+          fi
+          exit "$RC"
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.ref_name }}
+          path: build.log
+          retention-days: 3
